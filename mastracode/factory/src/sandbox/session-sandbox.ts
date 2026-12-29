@@ -10,6 +10,7 @@ import {
   setupMarkerContent,
 } from '@internal/workspace';
 
+import type { RequestContext } from '@mastra/core/request-context';
 import type {
   FactorySandbox,
   FactorySandboxContext as CoreFactorySandboxContext,
@@ -33,6 +34,41 @@ import { deriveLocalWorkdir, deriveRemoteRepoDir, repoDirUnder, repositoryDirect
  * depending on factory.
  */
 export type FactorySandboxContext = CoreFactorySandboxContext;
+
+/**
+ * Board-phase metadata resolved for a Factory run and carried on a top-level
+ * `RequestContext` key so it survives `AgentController.buildRequestContext()`,
+ * which clones top-level entries while rebuilding `controller`.
+ */
+export type FactorySandboxPhaseMetadata = Pick<
+  FactorySandboxContext,
+  'workItemId' | 'boardKey' | 'phaseKey' | 'role'
+>;
+
+export const FACTORY_SANDBOX_METADATA_KEY = 'mastra__factorySandboxMetadata';
+
+export function setFactorySandboxMetadata(
+  requestContext: RequestContext,
+  metadata: FactorySandboxPhaseMetadata,
+): void {
+  requestContext.set(FACTORY_SANDBOX_METADATA_KEY, metadata);
+}
+
+export function getFactorySandboxMetadata(
+  requestContext: RequestContext | undefined,
+): FactorySandboxPhaseMetadata | undefined {
+  if (!requestContext || typeof requestContext.get !== 'function') return undefined;
+  const value = requestContext.get(FACTORY_SANDBOX_METADATA_KEY);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const metadata: FactorySandboxPhaseMetadata = {
+    ...(typeof record.workItemId === 'string' && record.workItemId ? { workItemId: record.workItemId } : {}),
+    ...(typeof record.boardKey === 'string' && record.boardKey ? { boardKey: record.boardKey } : {}),
+    ...(typeof record.phaseKey === 'string' && record.phaseKey ? { phaseKey: record.phaseKey } : {}),
+    ...(typeof record.role === 'string' && record.role ? { role: record.role } : {}),
+  };
+  return Object.keys(metadata).length > 0 ? metadata : undefined;
+}
 
 /**
  * The deploy's sandbox configuration: construct a session's sandbox from

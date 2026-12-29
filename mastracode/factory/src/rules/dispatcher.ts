@@ -65,6 +65,8 @@ import { changeRequestReview } from '../boards/phase-outcomes.js';
 import { toBoardSource } from '../boards/project-boards.js';
 import type { ProjectBoardSource } from '../boards/project-boards.js';
 import { BUILT_IN_EVENT_ROUTES } from '../boards/work-routes.js';
+import { setFactorySandboxMetadata } from '../sandbox/session-sandbox.js';
+import type { FactorySandboxPhaseMetadata } from '../sandbox/session-sandbox.js';
 import {
   FACTORY_OPEN_RUN_STALE_MS,
   heartbeatSessionOpenRun,
@@ -600,10 +602,12 @@ function factoryRequestContext(input: {
   binding: FactoryRunBindingRecord;
   userId: string;
   orgId: string;
+  sandbox?: FactorySandboxPhaseMetadata;
 }): RequestContext {
-  const { session, binding, userId, orgId } = input;
+  const { session, binding, userId, orgId, sandbox } = input;
   const requestContext = new RequestContext();
   requestContext.set('user', { workosId: userId, organizationId: orgId });
+  if (sandbox) setFactorySandboxMetadata(requestContext, sandbox);
   requestContext.set('controller', {
     state: session.state.get(),
     getState: () => session.state.get(),
@@ -1429,6 +1433,45 @@ export class FactoryDecisionDispatcher {
   }
 
   /**
+   * Resolves board-phase metadata for a binding's sandbox context. Reuses an
+   * already-loaded work item when provided (`null` included); otherwise loads
+   * it safely using the binding. Only sets `phaseKey` for a single working
+   * phase whose runner context matches `binding.role`.
+   */
+  async #resolveSandboxMetadata(
+    binding: FactoryRunBindingRecord,
+    loadedItem?: Card | null,
+  ): Promise<FactorySandboxPhaseMetadata> {
+    const base: FactorySandboxPhaseMetadata = {
+      workItemId: binding.workItemId,
+      role: binding.role,
+    };
+    try {
+      const item =
+        loadedItem !== undefined
+          ? loadedItem
+          : await this.#storage.get({ orgId: binding.orgId, id: binding.workItemId });
+      if (!item) return base;
+      const boardKey = boardForWorkItem(item);
+      const board = (await this.#boards.load(binding)).get(boardKey);
+      if (!board) return base;
+      if (item.stages.length !== 1) return { ...base, boardKey };
+      const stage = item.stages[0]!;
+      const phase = board.phases[stage];
+      if (phase?.kind !== 'working' || phase.runner.context !== binding.role) {
+        return { ...base, boardKey };
+      }
+      return { ...base, boardKey, phaseKey: stage };
+    } catch (error) {
+      console.warn(
+        `Factory sandbox metadata lookup failed for card=${binding.workItemId} role=${binding.role}`,
+        sanitizeDispatchError(error),
+      );
+      return base;
+    }
+  }
+
+  /**
    * Whether a run is still live on a binding whose durable session is gone: running here on
    * the binding's thread, or heartbeating on another dispatcher under this exact binding.
    * Reads the shared ledger only, never a session's legacy thread settings.
@@ -2025,12 +2068,14 @@ export class FactoryDecisionDispatcher {
           const startedBy = item?.sessions[binding.role]?.startedBy;
           if (!startedBy) throw new Error(`Factory binding ${binding.id} has no authenticated session owner.`);
           await this.#primeCredentials?.({ orgId: record.orgId, userId: startedBy });
-          const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId });
+          const sandbox = await this.#resolveSandboxMetadata(binding, item);
+          const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId }, sandbox);
           const requestContext = factoryRequestContext({
             session,
             binding,
             userId: startedBy,
             orgId: record.orgId,
+            sandbox,
           });
           const resolved =
             decision.skillName === undefined
@@ -2049,7 +2094,7 @@ export class FactoryDecisionDispatcher {
                     name: decision.skillName,
                     arguments: decision.arguments,
                   });
-          await this.#switchThread(session, binding, { userId: startedBy, orgId: record.orgId });
+          await this.#switchThread(session, binding, { userId: startedBy, orgId: record.orgId }, sandbox);
           this.#reviewSessions.set(record, { sessionId: binding.sessionId, threadId: binding.threadId });
           const kickoffId =
             record.deliveryGeneration === 0 ? record.id : `${record.id}:retry:${record.deliveryGeneration}`;
@@ -2412,12 +2457,14 @@ export class FactoryDecisionDispatcher {
         const startedBy = item?.sessions[binding.role]?.startedBy;
         if (!startedBy) throw new Error(`Factory binding ${binding.id} has no authenticated session owner.`);
         await this.#primeCredentials?.({ orgId: record.orgId, userId: startedBy });
-        const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId });
+        const sandbox = await this.#resolveSandboxMetadata(binding, item);
+        const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId }, sandbox);
         const requestContext = factoryRequestContext({
           session,
           binding,
           userId: startedBy,
           orgId: record.orgId,
+          sandbox,
         });
         await awaitNotification(
           () =>
@@ -2467,8 +2514,15 @@ export class FactoryDecisionDispatcher {
         const startedBy = item?.sessions[binding.role]?.startedBy;
         if (!startedBy) throw new Error(`Factory binding ${binding.id} has no authenticated session owner.`);
         await this.#primeCredentials?.({ orgId: record.orgId, userId: startedBy });
-        const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId });
-        const requestContext = factoryRequestContext({ session, binding, userId: startedBy, orgId: record.orgId });
+        const sandbox = await this.#resolveSandboxMetadata(binding, item);
+        const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId }, sandbox);
+        const requestContext = factoryRequestContext({
+          session,
+          binding,
+          userId: startedBy,
+          orgId: record.orgId,
+          sandbox,
+        });
         await awaitNotification(() =>
           session.sendNotificationSignal(
             {
@@ -3444,7 +3498,8 @@ export class FactoryDecisionDispatcher {
     const startedBy = item?.sessions[binding.role]?.startedBy;
     if (!startedBy) throw new Error(`Factory binding ${binding.id} has no authenticated session owner.`);
     await this.#primeCredentials?.({ orgId: record.orgId, userId: startedBy });
-    const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId });
+    const sandbox = await this.#resolveSandboxMetadata(binding, item);
+    const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId }, sandbox);
     const author = decision.author
       ? `@${decision.author}${decision.authorTrusted ? '' : ' (untrusted author)'}`
       : decision.authorTrusted
@@ -3472,7 +3527,13 @@ export class FactoryDecisionDispatcher {
         {
           ifActive: { behavior: 'persist' },
           ifIdle: { behavior: wakes ? 'wake' : 'persist' },
-          requestContext: factoryRequestContext({ session, binding, userId: startedBy, orgId: record.orgId }),
+          requestContext: factoryRequestContext({
+            session,
+            binding,
+            userId: startedBy,
+            orgId: record.orgId,
+            sandbox,
+          }),
         },
       ),
     );
@@ -3593,10 +3654,11 @@ export class FactoryDecisionDispatcher {
   async #findSession(
     binding: FactoryRunBindingRecord,
     owner: SessionOwner,
+    sandbox?: FactorySandboxPhaseMetadata,
   ): Promise<BoundDispatcherSession | undefined> {
     const session = await this.#controller.getSession(binding.sessionId);
     if (!session) return undefined;
-    await this.#switchThread(session, binding, owner);
+    await this.#switchThread(session, binding, owner, sandbox);
     return session;
   }
 
@@ -3770,8 +3832,12 @@ export class FactoryDecisionDispatcher {
     return open.filter((_, index) => !ended[index]);
   }
 
-  async #requireSession(binding: FactoryRunBindingRecord, owner: SessionOwner): Promise<BoundDispatcherSession> {
-    const session = await this.#findSession(binding, owner);
+  async #requireSession(
+    binding: FactoryRunBindingRecord,
+    owner: SessionOwner,
+    sandbox?: FactorySandboxPhaseMetadata,
+  ): Promise<BoundDispatcherSession> {
+    const session = await this.#findSession(binding, owner, sandbox);
     if (!session) throw new FactoryDispatchError('session_unavailable', 'Bound Factory session not found.');
     return session;
   }
@@ -3782,9 +3848,17 @@ export class FactoryDecisionDispatcher {
     session: BoundDispatcherSession,
     binding: FactoryRunBindingRecord,
     owner: SessionOwner,
+    sandbox?: FactorySandboxPhaseMetadata,
   ): Promise<void> {
     if (session.thread.requireId() === binding.threadId) return;
-    const requestContext = factoryRequestContext({ session, binding, userId: owner.userId, orgId: owner.orgId });
+    const resolvedSandbox = sandbox ?? (await this.#resolveSandboxMetadata(binding));
+    const requestContext = factoryRequestContext({
+      session,
+      binding,
+      userId: owner.userId,
+      orgId: owner.orgId,
+      sandbox: resolvedSandbox,
+    });
     await session.thread.switch({ threadId: binding.threadId, requestContext });
   }
 
@@ -4016,12 +4090,14 @@ export class FactoryDecisionDispatcher {
             return;
           }
           await this.#primeCredentials?.({ orgId: record.orgId, userId: startedBy });
-          const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId });
+          const sandbox = await this.#resolveSandboxMetadata(binding, item);
+          const session = await this.#requireSession(binding, { userId: startedBy, orgId: record.orgId }, sandbox);
           const requestContext = factoryRequestContext({
             session,
             binding,
             userId: startedBy,
             orgId: record.orgId,
+            sandbox,
           });
           // The run's own verdict, not the delivery's: a kickoff delivered
           // into a run that is already terminating is consumed without

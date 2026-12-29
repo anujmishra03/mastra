@@ -41,6 +41,7 @@ import type { RunQueueResponse } from '../routes/contracts.js';
 import { prepareFactoryRuleBinding } from '../routes/surface.js';
 import { fakeRouteAuth, mountApiRoutes } from '../routes/test-utils.js';
 import { WorkItemRoutes } from '../routes/work-items.js';
+import { getFactorySandboxMetadata } from '../sandbox/session-sandbox.js';
 import { resolveFactoryCredentialTenant } from '../session/credential-policy.js';
 import {
   FACTORY_OPEN_RUNS_SETTING,
@@ -13298,5 +13299,278 @@ describe("the board's run queue on a host that runs phase agents itself", () => 
     });
 
     expect(await readQueue()).toMatchObject({ running: 0, claimed: [], queuedCount: 0, queued: [] });
+  });
+});
+
+describe('sandbox phase metadata', () => {
+  async function dispatchMessageWithCard(options: {
+    stages: string[];
+    board?: string;
+    role: string;
+    boards?: BoardRegistry;
+    switchThread?: boolean;
+  }) {
+    const storage = (await createFactoryStorageForTests()).workItems;
+    const item = (
+      await storage.upsert({
+        orgId: 'org-1',
+        userId: 'user-1',
+        factoryProjectId: PROJECT_ID,
+        input: {
+          externalSource: { integrationId: 'github', type: 'issue', externalId: `github-issue:${randomUUID()}` },
+          title: 'Sandbox metadata card',
+          board: options.board,
+          stages: options.stages,
+          sessions: {},
+          metadata: { authorTrusted: true },
+        },
+      })
+    ).item;
+    const boards = options.boards ?? boardRegistryOf([workBoard]);
+    const transitionService = new FactoryTransitionService({ storage, boards });
+    await commitDecisions(storage, item, [
+      {
+        type: 'sendMessage',
+        role: options.role,
+        message: 'Check sandbox metadata.',
+        priority: 'high',
+        idleBehavior: 'wake',
+        idempotencyKey: `sandbox-meta-${randomUUID()}`,
+      },
+    ]);
+    const binding = await storage.prepareRunStart({
+      orgId: 'org-1',
+      userId: 'user-1',
+      factoryProjectId: PROJECT_ID,
+      workItem: {
+        id: item.id,
+        input: {
+          externalSource: item.externalSource,
+          title: item.title,
+          board: options.board,
+          stages: options.stages,
+          sessions: {},
+          metadata: item.metadata,
+        },
+      },
+      role: options.role,
+      session: { sessionId: 'session-1', branch: 'factory/issue-1', threadId: 'thread-1' },
+      resourceId: PROJECT_ID,
+      kickoffKey: `kickoff-${randomUUID()}`,
+      kickoffMessage: null,
+    });
+    const { controller, session, sendNotificationSignal } = createSession();
+    if (options.switchThread) {
+      session.thread.requireId.mockReturnValue('thread-other');
+    }
+    const getSpy = vi.spyOn(storage, 'get');
+    const dispatcher = new FactoryDecisionDispatcher({
+      controller: controller as never,
+      boards,
+      transitionService,
+      storage,
+      ownerId: 'worker-1',
+    });
+
+    await dispatcher.runOnce(new Date('2030-01-01T00:00:00Z'));
+
+    return {
+      item,
+      binding: binding.binding,
+      sendNotificationSignal,
+      switchThread: session.thread.switch,
+      getSpy,
+    };
+  }
+
+  function sandboxFromContext(requestContext: RequestContext | undefined) {
+    return getFactorySandboxMetadata(requestContext);
+  }
+
+  it('sets workItemId, boardKey, phaseKey, and role on the top-level RequestContext key and reuses the loaded item', async () => {
+    const { item, sendNotificationSignal, switchThread, getSpy } = await dispatchMessageWithCard({
+      stages: ['execute'],
+      role: 'work',
+      switchThread: true,
+    });
+
+    const expected = {
+      workItemId: item.id,
+      boardKey: 'work',
+      phaseKey: 'execute',
+      role: 'work',
+    };
+    const notificationContext = sendNotificationSignal.mock.calls[0]?.[1]?.requestContext;
+    const switchContext = switchThread.mock.calls[0]?.[0]?.requestContext;
+    expect(sandboxFromContext(notificationContext)).toEqual(expected);
+    expect(notificationContext?.get('controller')).not.toHaveProperty('factorySandbox');
+    expect(switchThread).toHaveBeenCalledTimes(1);
+    expect(sandboxFromContext(switchContext)).toEqual(expected);
+    expect(switchContext?.get('controller')).not.toHaveProperty('factorySandbox');
+    // `sendMessage` loads the card once and reuses it across both `#switchThread` and `sendNotificationSignal`.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('omits boardKey and phaseKey when the card board does not resolve', async () => {
+    const { item, sendNotificationSignal } = await dispatchMessageWithCard({
+      board: 'missing-board',
+      stages: ['execute'],
+      role: 'work',
+    });
+
+    const sandbox = sandboxFromContext(sendNotificationSignal.mock.calls[0]?.[1]?.requestContext);
+    expect(sandbox).toEqual({ workItemId: item.id, role: 'work' });
+    expect(sandbox).not.toHaveProperty('boardKey');
+    expect(sandbox).not.toHaveProperty('phaseKey');
+  });
+
+  it('omits phaseKey when the card occupies multiple stages', async () => {
+    const { item, sendNotificationSignal } = await dispatchMessageWithCard({
+      stages: ['planning', 'execute'],
+      role: 'work',
+    });
+
+    const sandbox = sandboxFromContext(sendNotificationSignal.mock.calls[0]?.[1]?.requestContext);
+    expect(sandbox).toEqual({ workItemId: item.id, boardKey: 'work', role: 'work' });
+    expect(sandbox).not.toHaveProperty('phaseKey');
+  });
+
+  it('omits phaseKey when the stage does not exist on the board', async () => {
+    const { item, sendNotificationSignal } = await dispatchMessageWithCard({
+      stages: ['nonexistent-phase'],
+      role: 'work',
+    });
+
+    const sandbox = sandboxFromContext(sendNotificationSignal.mock.calls[0]?.[1]?.requestContext);
+    expect(sandbox).toEqual({ workItemId: item.id, boardKey: 'work', role: 'work' });
+    expect(sandbox).not.toHaveProperty('phaseKey');
+  });
+
+  it.each(['intake', 'done'])('omits phaseKey when the card is in non-working phase %s', async stage => {
+    const { item, sendNotificationSignal } = await dispatchMessageWithCard({
+      stages: [stage],
+      role: 'work',
+    });
+
+    const sandbox = sandboxFromContext(sendNotificationSignal.mock.calls[0]?.[1]?.requestContext);
+    expect(sandbox).toEqual({ workItemId: item.id, boardKey: 'work', role: 'work' });
+    expect(sandbox).not.toHaveProperty('phaseKey');
+  });
+
+  it('omits phaseKey when the binding role does not match the phase runner context', async () => {
+    const { item, sendNotificationSignal } = await dispatchMessageWithCard({
+      stages: ['execute'],
+      role: 'review',
+    });
+
+    const sandbox = sandboxFromContext(sendNotificationSignal.mock.calls[0]?.[1]?.requestContext);
+    expect(sandbox).toEqual({ workItemId: item.id, boardKey: 'work', role: 'review' });
+    expect(sandbox).not.toHaveProperty('phaseKey');
+  });
+
+  it('loads metadata safely on thread switch when the work item is missing or lookup fails', async () => {
+    for (const mode of ['missing', 'error'] as const) {
+      const storage = (await createFactoryStorageForTests()).workItems;
+      const item = (
+        await storage.upsert({
+          orgId: 'org-1',
+          userId: 'user-1',
+          factoryProjectId: PROJECT_ID,
+          input: {
+            externalSource: { integrationId: 'github', type: 'issue', externalId: `github-issue:${randomUUID()}` },
+            title: 'Thread switch card',
+            stages: ['done'],
+            sessions: {},
+            metadata: { authorTrusted: true },
+          },
+        })
+      ).item;
+      const boards = boardRegistryOf([workBoard]);
+      const transitionService = new FactoryTransitionService({ storage, boards });
+      await storage.prepareRunStart({
+        orgId: 'org-1',
+        userId: 'user-1',
+        factoryProjectId: PROJECT_ID,
+        workItem: {
+          id: item.id,
+          input: {
+            externalSource: item.externalSource,
+            title: item.title,
+            stages: ['done'],
+            sessions: {},
+            metadata: item.metadata,
+          },
+        },
+        role: 'work',
+        session: { sessionId: 'session-1', branch: 'factory/issue-1', threadId: 'thread-1' },
+        resourceId: PROJECT_ID,
+        kickoffKey: `switch-${mode}-${randomUUID()}`,
+        kickoffMessage: null,
+      });
+      await commitDecisions(storage, item, [
+        {
+          type: 'routeEvent',
+          idempotencyKey: `route-reopen-${mode}-${randomUUID()}`,
+          event: { type: 'work_item.reopened', actorTrusted: true },
+        },
+      ]);
+      const { controller, session } = createSession();
+      session.thread.requireId.mockReturnValue('thread-other');
+      const intakeRoutes: IntakeRoutesReader = {
+        listIntakeRoutes: async () => [
+          {
+            id: `reopen-to-review-${mode}`,
+            orgId: 'org-1',
+            factoryProjectId: PROJECT_ID,
+            name: 'Reopen to review',
+            enabled: true,
+            position: 0,
+            on: ['work_item.reopened'],
+            when: null,
+            target: { boardKey: 'work', phaseKey: 'pr-review', moveToBoardKey: null },
+            revision: 1,
+            createdBy: 'user-1',
+            createdAt: new Date(0),
+            updatedBy: 'user-1',
+            updatedAt: new Date(0),
+          },
+        ],
+        readIntakeOrder: async () => ({ boardKeys: ['work'], origin: 'explicit' }),
+        recordIntakeDecision: async () => ({}) as never,
+        resolveNotRouted: async () => undefined as never,
+      };
+      const origGet = storage.get.bind(storage);
+      let reads = 0;
+      vi.spyOn(storage, 'get').mockImplementation(async args => {
+        reads += 1;
+        // Let `#requireItem` resolve the card; fail or return null when `#switchThread` re-reads it.
+        if (reads > 1) {
+          if (mode === 'error') throw new Error('transient read error');
+          return null;
+        }
+        return origGet(args);
+      });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const dispatcher = new FactoryDecisionDispatcher({
+          controller: controller as never,
+          boards,
+          intakeRoutes,
+          transitionService,
+          storage,
+          ownerId: 'worker-1',
+        });
+
+        await dispatcher.runOnce(new Date('2030-01-01T00:00:00Z'));
+
+        expect(session.thread.switch).toHaveBeenCalledTimes(1);
+        const sandbox = sandboxFromContext(session.thread.switch.mock.calls[0]?.[0]?.requestContext);
+        expect(sandbox).toEqual({ workItemId: item.id, role: 'work' });
+        expect(sandbox).not.toHaveProperty('boardKey');
+        expect(sandbox).not.toHaveProperty('phaseKey');
+      } finally {
+        warn.mockRestore();
+      }
+    }
   });
 });

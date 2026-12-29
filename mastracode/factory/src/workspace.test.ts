@@ -170,6 +170,7 @@ import {
   hasFailedSetupCommand,
   peekSessionSandbox,
   recordFailedSetupCommand,
+  setFactorySandboxMetadata,
   swapSessionSandboxVmId,
   takeFailedSetupMarkerDrop,
 } from './sandbox/session-sandbox.js';
@@ -6617,6 +6618,126 @@ describe('factory environment sandbox context', () => {
         (call: [unknown]) => call[0],
       );
       expect(writes).toEqual([{ orgId: 'org-1', id: 'project-1', status: 'configured', error: null }]);
+    });
+
+    it('forwards Factory board-phase metadata from the top-level RequestContext key into sandbox create()', async () => {
+      const { resolver, sandbox } = environmentFixture({ links: twoLinks });
+      addProject();
+      addSession({ id: 'session-phase', factoryProjectId: 'factory-1' });
+      const requestContext = createGithubRequestContext('project-1', 'session-phase');
+      setFactorySandboxMetadata(requestContext, {
+        workItemId: 'work-item-42',
+        boardKey: 'work',
+        phaseKey: 'execute',
+        role: 'work',
+      });
+
+      await resolver({ requestContext } as never);
+
+      expect(sandbox.calls).toHaveLength(1);
+      expect(sandbox.calls[0]!.ctx).toMatchObject({
+        sessionId: 'session-phase',
+        threadId: 'session-phase',
+        workItemId: 'work-item-42',
+        boardKey: 'work',
+        phaseKey: 'execute',
+        role: 'work',
+      });
+    });
+
+    it('preserves board-phase metadata through AgentController.buildRequestContext() into sandbox create()', async () => {
+      const { resolver, sandbox } = environmentFixture({ links: twoLinks });
+      addProject();
+      let seenController: Record<string, unknown> | undefined;
+      const agentController = new AgentController<any>({
+        id: 'factory-sandbox-metadata-test',
+        storage: new InMemoryStore(),
+        modes: [
+          {
+            id: 'build',
+            name: 'Build',
+            default: true,
+            agent: new Agent({ name: 'test', instructions: 'test', model: 'openai/gpt-4o' }),
+          },
+        ],
+        initialState: { projectPath: '', projectName: '' },
+        workspace: async input => {
+          seenController = input.requestContext.get('controller') as Record<string, unknown> | undefined;
+          return resolver(input);
+        },
+      });
+      await agentController.init();
+
+      // Create the session before its source-control row exists so createSession()
+      // leaves session.getWorkspace() unset, forcing resolveWorkspace() through
+      // AgentController.buildRequestContext().
+      const session = await agentController.createSession({
+        id: 'session-rebuilt-ctx',
+        ownerId: 'user-1',
+        resourceId: 'project-1',
+        threadId: 'session-rebuilt-ctx',
+        tags: { factoryProjectId: 'project-1' },
+      });
+      expect(session.getWorkspace()).toBeUndefined();
+
+      addSession({ id: 'session-rebuilt-ctx', factoryProjectId: 'factory-1' });
+      const callerContext = createGithubRequestContext('project-1', 'session-rebuilt-ctx');
+      // Plant a custom property on `controller` to prove buildRequestContext() drops it.
+      (callerContext.get('controller') as Record<string, unknown>).factorySandbox = {
+        workItemId: 'should-be-dropped',
+      };
+      setFactorySandboxMetadata(callerContext, {
+        workItemId: 'work-item-77',
+        boardKey: 'work',
+        phaseKey: 'execute',
+        role: 'work',
+      });
+
+      const workspace = await agentController.resolveWorkspace({ session, requestContext: callerContext });
+
+      expect(workspace).toBeDefined();
+      expect(seenController).toBeDefined();
+      expect(seenController).not.toHaveProperty('factorySandbox');
+      expect(sandbox.calls).toHaveLength(1);
+      expect(sandbox.calls[0]!.ctx).toMatchObject({
+        sessionId: 'session-rebuilt-ctx',
+        threadId: 'session-rebuilt-ctx',
+        workItemId: 'work-item-77',
+        boardKey: 'work',
+        phaseKey: 'execute',
+        role: 'work',
+      });
+    });
+
+    it('omits absent board-phase metadata fields when creating a sandbox', async () => {
+      const { resolver, sandbox } = environmentFixture({ links: twoLinks });
+      addProject();
+      addSession({ id: 'session-partial', factoryProjectId: 'factory-1' });
+      const requestContext = createGithubRequestContext('project-1', 'session-partial');
+      setFactorySandboxMetadata(requestContext, {
+        workItemId: 'work-item-99',
+        role: 'review',
+      });
+
+      await resolver({ requestContext } as never);
+
+      expect(sandbox.calls).toHaveLength(1);
+      expect(sandbox.calls[0]!.ctx).toMatchObject({
+        workItemId: 'work-item-99',
+        role: 'review',
+      });
+      expect(sandbox.calls[0]!.ctx).not.toHaveProperty('boardKey');
+      expect(sandbox.calls[0]!.ctx).not.toHaveProperty('phaseKey');
+
+      addSession({ id: 'session-none', factoryProjectId: 'factory-1' });
+      const plainContext = createGithubRequestContext('project-1', 'session-none');
+      await resolver({ requestContext: plainContext } as never);
+
+      expect(sandbox.calls).toHaveLength(2);
+      expect(sandbox.calls[1]!.ctx).not.toHaveProperty('workItemId');
+      expect(sandbox.calls[1]!.ctx).not.toHaveProperty('boardKey');
+      expect(sandbox.calls[1]!.ctx).not.toHaveProperty('phaseKey');
+      expect(sandbox.calls[1]!.ctx).not.toHaveProperty('role');
     });
   });
 });

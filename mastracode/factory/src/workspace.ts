@@ -64,6 +64,7 @@ import {
   createSessionSetupHook,
   dropFailedSetupMarkersOnNextStart,
   evictSessionSandbox,
+  getFactorySandboxMetadata,
   getSessionSandbox,
   hasFailedSetupCommand,
   readCheckoutHeads,
@@ -835,6 +836,7 @@ export function createWorkspaceFactory(options: CreateWorkspaceFactoryOptions = 
 
   const resolve = async ({ requestContext, mastra, skillExtension }: DynamicWorkspaceContext) => {
     const ctx = requestContext.get('controller') as AgentControllerRequestContext<MastraCodeState> | undefined;
+    const sandboxMetadata = getFactorySandboxMetadata(requestContext);
     const resolvedSession = ctx?.sessionId ? await resolveSourceControlSession(sourceControls, ctx.sessionId) : null;
     const session = resolvedSession?.session ?? null;
     const sourceControl = resolvedSession?.provider;
@@ -1174,6 +1176,10 @@ export function createWorkspaceFactory(options: CreateWorkspaceFactoryOptions = 
                 // original VM instead of provisioning a replacement.
                 sandboxId: session.sandboxId ?? undefined,
                 repoFullName,
+                ...(sandboxMetadata?.workItemId ? { workItemId: sandboxMetadata.workItemId } : {}),
+                ...(sandboxMetadata?.boardKey ? { boardKey: sandboxMetadata.boardKey } : {}),
+                ...(sandboxMetadata?.phaseKey ? { phaseKey: sandboxMetadata.phaseKey } : {}),
+                ...(sandboxMetadata?.role ? { role: sandboxMetadata.role } : {}),
                 ...sandboxBuildContext(sandboxEnv),
                 ...(environment
                   ? environmentSandboxContext(environment, {
